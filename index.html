@@ -21,7 +21,7 @@ https://github.com/anilkdhanda18/manuscriptchecker/
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta name="application-version" content="102">
+<meta name="application-version" content="103">
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="copyright" content="Copyright © 2026 Anil Dhanda" />
@@ -6664,6 +6664,7 @@ table.ledger tbody>tr:last-child>td{
             </div>
           </div>
     
+          <label class="mc-help-preference"><input type="checkbox" id="kw-alpha" checked><span>Check that keywords are in alphabetical order (switch off for journals that do not ask for it)</span></label>
           <p class="readability-foot"><span id="sentence-max-hint">Sentence range: 10–100.</span> <span id="paragraph-range-hint">Paragraph range: 20–1000; maximum must be greater than minimum. Section-aware exclusions still apply.</span></p>
         </section>
     
@@ -31441,6 +31442,62 @@ fteAnalyze=function(blocks){
   }
 
 
+  // Keyword checks: alphabetical order (optional), capitalisation, separators, count, repeats, title repeats.
+  function mcKeywordChecks(text){
+    const t=String(text||"");
+    const m=t.match(/(?:^|\n)[ \t]*(key\s*-?\s*words?|index\s+terms)\s*[:：—–]\s*([^\n]+)/i);
+    if(!m) return [];
+    const line=m[2].trim().replace(/[\s.;,]+$/,""),at=m.index+m[0].indexOf(m[2]);
+    const sepCount=c=>line.split(c).length-1;
+    const sep=[";","|","•","·"].find(c=>sepCount(c)>0)||",";
+    const items=line.split(sep).map(x=>x.trim()).filter(Boolean);
+    if(items.length<2) return [];
+    const esc=x=>String(x).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+    const snippet=`<span class="eng-context">${esc(m[1])}: ${esc(line)}</span>`;
+    const out=[],add=(code,msg,suggestion)=>out.push({category:"Keywords",severity:"info",code,index:at,token:"",msg,suggestion,snippet});
+    const key=x=>x.normalize("NFKD").replace(/[̀-ͯ]/g,"").toLowerCase().replace(/[^a-z0-9 ]+/g," ").replace(/\s+/g," ").trim();
+    // 1. Alphabetical order (can be switched off in the settings).
+    const kwAlpha=document.getElementById("kw-alpha");
+    if(!kwAlpha||kwAlpha.checked){
+      const col=new Intl.Collator("en",{sensitivity:"base",numeric:true,ignorePunctuation:true});
+      const br=items.findIndex((x,i)=>i>0&&col.compare(key(items[i-1]),key(x))>0);
+      if(br>0){
+        const sorted=[...items].sort((a,b)=>col.compare(key(a),key(b)));
+        add("KEYWORD_ORDER",`Keywords are not in alphabetical order: "${items[br-1]}" comes before "${items[br]}".`,
+          `If the journal asks for alphabetical keywords, use: ${sorted.join(sep===","?", ":`${sep} `)}`);
+      }
+    }
+    // 2. Repeated keywords.
+    const seen=new Map(),reps=[];
+    items.forEach(x=>{const k=key(x);if(seen.has(k))reps.push(x);else seen.set(k,x);});
+    if(reps.length) add("KEYWORD_REPEATED",`Repeated keyword${reps.length>1?"s":""}: ${reps.map(x=>`"${x}"`).join(", ")}.`,"Remove the repeated keyword.");
+    // 3. Number of keywords.
+    if(items.length>6) add("KEYWORD_COUNT",`${items.length} keywords are listed. Many journals allow at most 6.`,"Check the journal's limit and shorten the list if needed.");
+    // 4. A comma inside a semicolon (or bar/bullet) list is usually a stray separator.
+    if(sep!==","){
+      const stray=items.filter(x=>x.includes(","));
+      if(stray.length) add("KEYWORD_SEPARATOR",`The keywords are separated by "${sep}", and ${stray.length>1?"these keywords contain":"this keyword contains"} a comma: ${stray.map(x=>`"${x}"`).join(", ")}.`,`Use "${sep}" between keywords, or remove the comma if it is one keyword.`);
+    }
+    // 5. Capitalisation: first-letter case across the list, and Title vs sentence case across multi-word keywords.
+    const words=x=>x.split(/\s+/).filter(Boolean);
+    const plain=w=>/^\p{L}[\p{Ll}'’-]*$/u.test(w)&&!/\d/.test(w)&&w.replace(/[^\p{L}]/gu,"").length>=3&&!/^(?:and|of|for|the|in|on|to|with|via|by|from)$/i.test(w);
+    const firstCase=x=>{const w=words(x)[0]||"";return plain(w)?(/^\p{Lu}/u.test(w)?"Cap":"low"):null;};
+    const laterCase=x=>{const ws=words(x).slice(1).filter(plain);if(!ws.length)return null;const up=ws.filter(w=>/^\p{Lu}/u.test(w)).length;return up===0?"sentence":up===ws.length?"title":"mixed";};
+    const odd=[];
+    const pick=(fn)=>{const v=items.map(x=>[x,fn(x)]).filter(p=>p[1]);if(v.length<3)return;const c={};v.forEach(p=>c[p[1]]=(c[p[1]]||0)+1);const [maj,n]=Object.entries(c).sort((a,b)=>b[1]-a[1])[0];if(n/v.length<0.6)return;v.forEach(p=>{if(p[1]!==maj&&!odd.includes(p[0]))odd.push(p[0]);});};
+    pick(firstCase);pick(laterCase);
+    if(odd.length) add("KEYWORD_CAPITALISATION",`Capitalisation differs from the other keywords: ${odd.map(x=>`"${x}"`).join(", ")}.`,"Use one capitalisation style for all keywords. Proper nouns and abbreviations keep their capitals.");
+    // 6. Keywords that only repeat words already in the title (optional note).
+    const before=t.slice(0,m.index),abs=before.search(/(?:^|\n)\s*abstract\b/i),head=(abs>0?before.slice(0,abs):before).split("\n").map(x=>x.trim()).filter(x=>{const n=x.split(/\s+/).length;return n>=4&&n<=40&&!/[@]|^(?:keywords?|abstract|title)\b/i.test(x);});
+    const title=head[0]||"";
+    if(title){
+      const tw=new Set(key(title).split(" "));
+      const dup=items.filter(x=>{const kw=key(x).split(" ").filter(w=>w.length>2);return kw.length&&kw.every(w=>tw.has(w)||tw.has(w.replace(/s$/,""))||tw.has(w+"s"));});
+      if(dup.length) add("KEYWORD_IN_TITLE",`${dup.length===1?"This keyword only repeats":"These keywords only repeat"} words from the title: ${dup.map(x=>`"${x}"`).join(", ")}.`,"Optional: keywords that add terms not in the title help indexing.");
+    }
+    return out;
+  }
+
   // Replace the active English analysis pathway with the focused four-check module.
   window.engAnalyze=function(text,sentenceLimit=ENG_SENTENCE_LIMIT_DEFAULT,paragraphLimits=null){
     if(paragraphLimits?.valid){
@@ -31449,6 +31506,7 @@ fteAnalyze=function(blocks){
     }
     const engSource=(DOCX_ENGLISH_TEXT&&DOCX_ENGLISH_TEXT.trim())?DOCX_ENGLISH_TEXT:text;
     const writingChecks=mcFocusedWritingCheck(engSource,sentenceLimit);
+    try{writingChecks.keywords=mcKeywordChecks(text||engSource);}catch(_e){writingChecks.keywords=[];}
     const paragraphCheck=engParagraphLengthCheck(engSource);
     return {
       writingChecks,
@@ -34567,6 +34625,12 @@ fteAnalyze=function(blocks){
         title:"Terminology variants",
         note:"Instances of each detected form are shown separately so you can compare how the terminology is used in the manuscript."
       }));
+    });
+
+    (wc.keywords||[]).forEach(it=>{
+      legacy.push(engLegacyIssue(it,rowIndex));
+      rows.push(engGroupRow({check:"Keywords",location:"Keywords",finding:it.msg,recommendation:it.suggestion,
+        instanceHtml:it.snippet,rowIndex:rowIndex++,title:"Keyword line",note:"The keyword line as found in the manuscript."}));
     });
 
     const table=body=>`<div class="ledger-scroll"><table class="ledger eng-reporting-table"><thead><tr><th>Check</th><th>Location</th><th>Finding</th><th>Recommendation</th></tr></thead><tbody>${body.join("")}</tbody></table></div>`;
